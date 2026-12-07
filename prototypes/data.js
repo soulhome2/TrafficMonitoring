@@ -1,7 +1,8 @@
 /* Demo fixtures for Hai Phong Port. Everything is deterministic: the same filter always gives the same numbers,
  * so a report cell and the search it opens agree on the count. */
 (function () {
-  const NOW = new Date(2026, 9, 14, 14, 32, 0);
+  // Store Hai Phong wall-clock values in UTC fields so the demo is independent of the browser time zone.
+  const NOW = new Date(Date.UTC(2026, 9, 14, 14, 32));
 
   // Table 1 in the RoadAR profile (SIM is out of scope, pedestrians are detected but not counted).
   const CLASSES = [
@@ -29,7 +30,7 @@
     { id: "ch3", lanes: [L(1, "in"), L(2, "in"), L(3, "out"), L(4, "out")], lpr: false, vol: 0.8, mix: PORT_MIX, speed: 36, load: "free" },
     { id: "ch4", lanes: [L(1, "in"), L(2, "in"), L(3, "out")],               lpr: false, vol: 1.1, mix: PORT_MIX, speed: 14, load: "jam" },
     { id: "ch5", lanes: [L(1, "in"), L(2, "out")],                          lpr: false, vol: 0.6, mix: QUAY_MIX, speed: 22, load: "free" },
-    { id: "ch6", lanes: [L(1, "in"), L(2, "out")],                          lpr: false, vol: 0.5, mix: QUAY_MIX, speed: 18, load: "free", offlineFrom: 11.07 },
+    { id: "ch6", lanes: [L(1, "in"), L(2, "out")],                          lpr: false, vol: 0.5, mix: QUAY_MIX, speed: 18, load: "free", offlineAt: new Date(Date.UTC(2026, 9, 14, 11, 7)) },
     { id: "ch7", lanes: [L(1, "out"), L(2, "out"), L(3, "out")],            lpr: false, vol: 1.2, mix: CITY_MIX, speed: 42, load: "free" },
     { id: "ch8", lanes: [L(1, "in"), L(2, "in"), L(3, "out"), L(4, "out")], lpr: false, vol: 1.0, mix: CITY_MIX, speed: 27, load: "dense" },
   ];
@@ -46,38 +47,64 @@
   }
   const rnd = (...k) => (hash(k.join("|")) % 100000) / 100000;
 
-  function dayDate(dayIdx) { const d = new Date(NOW); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - dayIdx); return d; }
+  function dayDate(dayIdx) { const d = new Date(clock()); d.setUTCHours(0, 0, 0, 0); d.setUTCDate(d.getUTCDate() - dayIdx); return d; }
 
-  /** Vehicles crossing the counting line of one lane for one class in one hour. dayIdx 0 = today. */
-  function count(chId, laneIdx, cls, dayIdx, hour) {
+  const demoStarted = Date.now();
+  const clock = () => new Date(+NOW + Date.now() - demoStarted);
+  const TIME_ZONE = "Asia/Ho_Chi_Minh";
+  const DEMO_LOAD = { ch1: [15, 28], ch2: [15, 28], ch3: [15, 28], ch4: [15, 28],
+    ch5: [10, 20], ch6: [10, 20], ch7: [15, 28], ch8: [15, 30] };
+  const OVERVIEW_GROUPS = { car: ["car"], truckH: ["lcv", "truckM", "truckH", "special"],
+    semi: ["semi"], bus: ["bus"], moto: ["moto", "bike"] };
+
+  function hourStart(dayIdx, hour) {
+    const day = dayDate(dayIdx);
+    day.setUTCHours(hour, 0, 0, 0);
+    return +day;
+  }
+
+  function recordingEnd(chId, now = clock()) {
+    return Math.min(+now, +(CH[chId].offlineAt ?? now));
+  }
+
+  function available(chId, time, now = clock()) {
+    return +time >= +dayDate(59) && +time < recordingEnd(chId, now);
+  }
+
+  function hourlyVolume(chId, laneIdx, cls, dayIdx, hour) {
     const ch = CH[chId];
-    let part = 1;
-    if (dayIdx === 0) {
-      const nowH = NOW.getHours() + NOW.getMinutes() / 60;
-      if (hour >= nowH) return 0;
-      if (hour + 1 > nowH) part = nowH - hour;
-      if (ch.offlineFrom != null) {
-        if (hour >= ch.offlineFrom) return 0;
-        if (hour + 1 > ch.offlineFrom) part = Math.min(part, ch.offlineFrom - hour);
-      }
-    }
-    const dow = dayDate(dayIdx).getDay();
+    const dow = dayDate(dayIdx).getUTCDay();
     const wk = dow === 0 ? 0.62 : dow === 6 ? 0.78 : 1;
     let curve = CURVE[hour];
     if (cls === "moto" || cls === "bike") curve *= (hour >= 6 && hour <= 8) || (hour >= 16 && hour <= 18) ? 1.45 : hour < 5 ? 0.35 : 1;
     if (cls === "bus") curve *= (hour >= 6 && hour <= 8) || (hour >= 16 && hour <= 18) ? 1.6 : hour < 5 ? 0.1 : 0.8;
     const laneF = 0.8 + 0.4 * rnd(chId, laneIdx, "lane");
-    const noise = 0.78 + 0.44 * rnd(chId, laneIdx, cls, dayIdx, hour);
-    return Math.round(BASE * ch.vol * laneF * curve * (ch.mix[cls] || 0) * noise * wk * part);
+    const noise = 0.78 + 0.44 * rnd(chId, laneIdx, cls, +dayDate(dayIdx), hour);
+    return Math.round(BASE * ch.vol * laneF * curve * (ch.mix[cls] || 0) * noise * wk);
   }
 
-  /** Split an hourly count into four quarter-hour counts that add up exactly. */
-  function quarters(total, ...key) {
-    const w = [0, 1, 2, 3].map((q) => 0.75 + 0.5 * rnd(...key, "q", q));
-    const s = w.reduce((a, b) => a + b, 0);
-    const out = w.map((x) => Math.floor((total * x) / s));
-    out[3] += total - out.reduce((a, b) => a + b, 0);
-    return out;
+  function bucket(chId, laneIdx, cls, dayIdx, hour, from, to, now) {
+    const start = hourStart(dayIdx, hour);
+    const end = Math.min(start + 3600000, recordingEnd(chId, now), to ?? Infinity);
+    const begin = Math.max(start, from ?? -Infinity);
+    const size = end > begin ? hourlyVolume(chId, laneIdx, cls, dayIdx, hour) : 0;
+    const skip = Math.max(0, Math.ceil((begin - start) * size / 3600000 - 0.5));
+    const stop = Math.max(skip, Math.ceil((end - start) * size / 3600000 - 0.5));
+    return { start, size, skip, stop };
+  }
+
+  function count(chId, laneIdx, cls, dayIdx, hour, from, to, now) {
+    const { skip, stop } = bucket(chId, laneIdx, cls, dayIdx, hour, from, to, now);
+    return stop - skip;
+  }
+
+  function bucketRecord(ch, laneIdx, cls, cells, index) {
+    const seed = bucketSeed(ch, laneIdx, cls, cells, index);
+    const ts = new Date(cells.start + (index + 0.5) * 3600000 / cells.size);
+    return record(seed, ch, laneIdx, cls, ts);
+  }
+  function bucketSeed(ch, laneIdx, cls, cells, index) {
+    return [ch, laneIdx, cls, cells.start, index].join("|");
   }
 
   const MAKES = {
@@ -143,17 +170,36 @@
     { type: "jam",       ch: "ch1", lane: 0, h: 7.8,   prio: "high",   status: "confirmed", dur: 52,   cls: ["semi", "semi", "truckH"] },
     { type: "wrong",     ch: "ch3", lane: 3, h: 6.4,   prio: "high",   status: "false",     dur: 1,    cls: ["bike"] },
     { type: "noparking", ch: "ch2", lane: 2, h: 5.2,   prio: "low",    status: "confirmed", dur: 25,   cls: ["semi"] },
+    { type: "noparking", ch: "ch3", lane: 2, h: 13.18, prio: "medium", status: "new", dur: 2, cls: ["truckM"] },
   ];
-  function atHour(h) { const d = new Date(NOW); d.setHours(0, 0, 0, 0); d.setSeconds(Math.round(h * 3600)); return d; }
+  function atHour(h) { const d = new Date(NOW); d.setUTCHours(0, 0, Math.round(h * 3600), 0); return d; }
+  function eventVehicles(event, start) {
+    const used = new Set();
+    return event.cls.flatMap((cls) => {
+      const candidates = [];
+      const hour = start.getUTCHours();
+      for (let h = Math.max(0, hour - 1); h <= Math.min(23, hour + 1); h++) {
+        const cells = bucket(event.ch, event.lane, cls, 0, h, +start - 300000, +start + 300000, NOW);
+        for (let i = cells.skip; i < cells.stop; i++) candidates.push(bucketRecord(event.ch, event.lane, cls, cells, i));
+      }
+      const record = candidates.filter((r) => !used.has(r.seed))
+        .sort((a, b) => Math.abs(a.ts - start) - Math.abs(b.ts - start))[0];
+      if (!record) return [];
+      used.add(record.seed);
+      return [record];
+    });
+  }
   const EVENTS = EV_DEF.map((e, i) => {
     const start = atHour(e.h);
     const id = `EV-${String(5120 - i)}`;
     return {
       id, type: e.type, ch: e.ch, laneIdx: e.lane, prio: e.prio, status: e.status, start,
       end: e.dur == null ? null : new Date(start.getTime() + e.dur * 60000),
-      vehicles: e.cls.map((cls, k) => record(`${id}-${k}`, e.ch, e.lane, cls, new Date(start.getTime() + k * 7000))),
+      vehicles: eventVehicles(e, start),
     };
   });
 
-  window.DATA = { NOW, CLASSES, CLS, GROUPS, CHANNELS, CH, count, quarters, record, rnd, hash, dayDate, EVENTS, MAKES, BODIES };
+  EVENTS.sort((a, b) => b.start - a.start);
+  window.DATA = { NOW, TIME_ZONE, DEMO_LOAD, OVERVIEW_GROUPS, CLASSES, CLS, GROUPS, CHANNELS, CH,
+    count, bucket, bucketRecord, bucketSeed, clock, available, recordingEnd, hourStart, record, rnd, hash, dayDate, EVENTS, MAKES, BODIES };
 })();
